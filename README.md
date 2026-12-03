@@ -1,20 +1,22 @@
-# B 站黑名单导出 / 导入 / 合并 小工具
+# B 站黑名单导出 / 导入 / 合并 / 自动拉黑 小工具
 
-> 三个工具
+> 四个工具
 >
 > * **bili\_blacklist\_exporter.console.js** — 在 B 站黑名单页面（Console）运行，导出 `simplified` JSON。
 > * **bili\_blacklist\_importer.console.js** — 在 B 站网站（Console）运行，读取 JSON 并批量拉黑 UID（调用 B 站 API）。
 > * **bili\_blacklist\_merge.local.html** — 本地打开的合并页面，支持混合格式识别、并/交/差集合并、导出多种兼容格式（可再次合并 / 可导入 / 纯 UID 列表）。
+> * **bili\_comment\_keyword\_blocker.user.js** — 油猴脚本，浏览视频时自动把评论区（含楼中楼）命中关键词的作者加入 B 站官方黑名单。
 
 ---
 
 ## 目录
 
-- [B 站黑名单导出 / 导入 / 合并 小工具](#b-站黑名单导出--导入--合并-小工具)
+- [B 站黑名单导出 / 导入 / 合并 / 自动拉黑 小工具](#b-站黑名单导出--导入--合并--自动拉黑-小工具)
   - [目录](#目录)
   - [快速开始](#快速开始)
   - [导出工具 — bili\_blacklist\_exporter.console.js](#导出工具--bili_blacklist_exporterconsolejs)
   - [导入工具 — bili\_blacklist\_importer.console.js](#导入工具--bili_blacklist_importerconsolejs)
+  - [自动拉黑工具 — bili\_comment\_keyword\_blocker.user.js](#自动拉黑工具--bili_comment_keyword_blockeruserjs)
   - [合并工具 — bili\_blacklist\_merge.local.html](#合并工具--bili_blacklist_mergelocalhtml)
   - [支持的文件格式（互操作）](#支持的文件格式互操作)
   - [典型工作流示例](#典型工作流示例)
@@ -25,11 +27,12 @@
 
 ## 快速开始
 
-1. 下载仓库（或把三个文件放在本地）。
+1. 下载仓库（或把需要的文件放在本地）。
 2. 在浏览器中打开 B 站黑名单页面：`https://account.bilibili.com/account/blacklist` 并登录。
 3. 打开浏览器开发者工具 → Console，将 `bili_blacklist_exporter.console.js` 的内容粘贴并回车，触发导出文件下载。
 4. 在合并场景下，用 `bili_blacklist_merge.local.html` 打开合并器页面（双击或用浏览器打开），加载或粘贴你要合并的 JSON 文件，点击“合并并预览”，选择下载格式（`meta+items` / `导入兼容(export)` / `uids`）。
 5. 想要批量拉黑时，打开 `https://account.bilibili.com` 或 `https://www.bilibili.com`（确保同一域），在 Console 粘贴并运行 `bili_blacklist_importer.console.js`，选择文件并按提示执行（脚本会尝试自动读取 `bili_jct`，若失败会提示手动输入）。
+6. 想要边看视频边按关键词拉黑：安装 Tampermonkey / Violentmonkey，新建脚本并粘贴 `bili_comment_keyword_blocker.user.js` 的内容，保存后刷新任意视频页。
 
 ---
 
@@ -79,6 +82,53 @@
 
 * 推荐在 B 站站内运行脚本以减小 CORS/凭证问题。
 * 若出现 `-111` 错误，多为 CSRF（`bili_jct`）问题；按提示手动粘贴或刷新 Cookie 后重试。
+
+---
+
+## 自动拉黑工具 — bili\_comment\_keyword\_blocker.user.js
+
+**用途**：油猴脚本。浏览任意视频时读取评论接口（主楼、置顶、热门、楼中楼），把命中关键词的评论作者加入 B 站官方黑名单。调用 `https://api.bilibili.com/x/relation/modify`，`act=5` 加入黑名单，`act=6` 取消拉黑，`csrf` 取自当前登录的 `bili_jct`。
+
+**匹配范围**：只匹配评论正文（`content.message`）与楼中楼回复，不匹配视频标题、UP 主名称。
+
+**安装**：
+
+1. 安装 Tampermonkey 或 Violentmonkey。
+2. 新建脚本 → 粘贴 `bili_comment_keyword_blocker.user.js` 全部内容 → 保存。
+3. 打开任意视频页（`www.bilibili.com/video/...`），左下角出现“关键词拉黑”按钮；安装或更新脚本后需刷新一次页面。
+
+**使用**：
+
+1. 点击“关键词拉黑” → 填写关键词 → “保存并应用”。
+2. 之后加载到的评论一旦命中，就按设定间隔调用接口拉黑作者；面板日志记录 UID、昵称、命中规则和评论片段。
+3. 日志中的“撤销”对该条执行 `act=6`，把人从黑名单移出。
+4. 不确定关键词是否合适时先勾“试运行”：只记录命中，不发任何拉黑请求。
+
+**关键词写法**（每行一个）：
+
+```
+广告
+代练
+re:^买.{0,4}粉
+# 井号开头的行会被忽略
+```
+
+* 普通行按子串匹配；默认忽略大小写，可在面板关闭。
+* `re:` 开头按正则表达式；也可写 `re:pattern/i` 指定标志。
+* 单字符关键词会在面板里提示误伤风险。
+
+**行为与限制**：
+
+* 跳过自己、UP 主（可关闭）、白名单 UID，以及本次已拉黑的作者。
+* 默认请求间隔 1200 ms、每页最多拉黑 20 人，均可在面板调整。
+* 未登录或读不到 `bili_jct` 时不发请求；遇到 `-352` / `-412` 风控会暂停本页自动拉黑并提示。
+* 成功记录保存在浏览器本地，可“导出拉黑记录”为 `simplified` 格式，交给本仓库的合并器或导入器继续处理。
+* 适用页面：视频页、播放列表、番剧、课堂、收藏夹播放页。
+
+**注意**：
+
+* 命中即拉黑，没有二次确认；关键词过宽会误伤。建议先试运行，再逐条增加关键词。
+* B 站黑名单有上限（500 人），脚本不会自动清理。
 
 ---
 
@@ -152,11 +202,23 @@
 * **导出文件中 `face` / `sign` 显示为 `null`**
 
   * 这是合并器在没有可靠来源时的保守处理；导入脚本并不依赖这些字段进行拉黑，仅使用 `mid`。如需保留这些字段，请在合并时保留原始值。
+* **自动拉黑脚本没有反应**
+
+  * 先确认已登录 B 站、面板状态不是“未登录”；再确认关键词已保存（状态行显示“运行中 · N 条关键词”）。
+  * 评论区是分页/懒加载的，脚本只处理已经加载出来的评论；滚动评论区后新加载的评论会被继续处理。
+  * 安装或更新脚本后需要刷新一次页面，才能从第一个评论请求开始接管。
+* **自动拉黑报 `-352` / `-412`**
+
+  * 触发风控。把“请求间隔”调大（例如 3000 ms）、降低“每页最多拉黑”，稍后刷新页面再试。
+* **误拉黑了怎么恢复**
+
+  * 在脚本面板的日志里点“撤销”；或打开 `https://account.bilibili.com/account/blacklist` 手动移出。
+  * 本仓库的导入器只支持拉黑（`act=5`），不支持批量取消；批量取消需要另外调用 `act=6`。
 
 ---
 
 ## 安全与隐私
 
-* **所有合并 / 导出操作均在本地浏览器执行**（不上传到第三方服务器）。导入工具会调用 B 站 API 将指定 UID 加入黑名单——这一步会向 B 站服务器发送请求。
+* **所有合并 / 导出操作均在本地浏览器执行**（不上传到第三方服务器）。导入工具与关键词自动拉黑脚本会调用 B 站 API（`/x/relation/modify`）将指定 UID 加入黑名单——这一步会向 B 站服务器发送请求。
 * **不要把 `bili_jct` 或 Cookie 信息贴到不受信任的地方**。若脚本提示手动粘贴 `bili_jct`，仅在本地、信任环境下操作。
-* 导出的文件包含用户 ID（mid），请谨慎处理与共享。
+* 关键词与拉黑记录保存在浏览器 `localStorage`（仅 `www.bilibili.com` 域），不会上传；导出的文件包含用户 ID（mid），请谨慎处理与共享。
