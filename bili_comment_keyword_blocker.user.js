@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         B站评论关键词自动拉黑
 // @namespace    https://github.com/newbie000652/bili-blacklist-tools
-// @version      1.0.0
+// @version      1.1.0
 // @description  浏览任意 B 站视频时，自动把评论区（含楼中楼）命中关键词的评论作者加入 B 站官方黑名单
 // @author       newbie000652
 // @license      MIT
+// @updateURL    https://raw.githubusercontent.com/newbie000652/bili-blacklist-tools/main/bili_comment_keyword_blocker.user.js
+// @downloadURL  https://raw.githubusercontent.com/newbie000652/bili-blacklist-tools/main/bili_comment_keyword_blocker.user.js
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/list/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -35,7 +37,7 @@
 
   /* ==================== 常量 ==================== */
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
   const PREFIX = '[B站关键词拉黑]';
   const MODIFY_API = 'https://api.bilibili.com/x/relation/modify';
   const MAX_LOG = 100;
@@ -52,6 +54,7 @@
   const DEFAULT_CONFIG = {
     enabled: true,
     dryRun: false,
+    debug: false,
     keywords: '',
     whitelist: '',
     matchReplies: true,
@@ -154,6 +157,12 @@
     capWarned: false,
     dryLogged: new Set(),
     notLoggedWarned: false,
+    parsedPayloads: 0,
+    parsedComments: 0,
+    apiComments: 0,
+    domParsed: 0,
+    lastPayloadUrl: '',
+    hookBroken: false,
   };
 
   let ui = {
@@ -175,6 +184,7 @@
     const cfg = Object.assign({}, DEFAULT_CONFIG, source);
     cfg.enabled = source.enabled !== false;
     cfg.dryRun = !!source.dryRun;
+    cfg.debug = !!source.debug;
     cfg.matchReplies = source.matchReplies !== false;
     cfg.skipUp = source.skipUp !== false;
     cfg.ignoreCase = source.ignoreCase !== false;
@@ -338,8 +348,15 @@
    * 处理评论接口的响应体。主楼、置顶、热门、楼中楼、根评论都在这里归一化。
    */
   function handleCommentPayload(json, url) {
-    if (!json || json.code !== 0 || !json.data) return;
+    if (!json || json.code !== 0 || !json.data) {
+      if (state.cfg && state.cfg.debug) {
+        console.info(PREFIX, '[debug] 评论响应无数据', url, 'code=', json && json.code);
+      }
+      return;
+    }
     const data = json.data;
+    state.parsedPayloads += 1;
+    state.lastPayloadUrl = String(url || '').slice(0, 120);
 
     if (data.upper && Number(data.upper.mid) > 0) {
       state.upUid = Number(data.upper.mid);
@@ -353,12 +370,17 @@
     if (data.upper && data.upper.top && typeof data.upper.top === 'object') buckets.push([data.upper.top]);
     if (data.root && typeof data.root === 'object') buckets.push([data.root]);
 
+    const before = state.parsedComments;
     for (let i = 0; i < buckets.length; i++) {
       const list = buckets[i];
       for (let j = 0; j < list.length; j++) {
         walkComment(list[j], 0);
       }
     }
+    if (state.cfg && state.cfg.debug) {
+      console.info(PREFIX, '[debug] 评论接口', state.lastPayloadUrl, '新增', state.parsedComments - before, '累计', state.parsedComments);
+    }
+    if (ui.status) renderStatus();
   }
 
   function walkComment(item, depth) {
@@ -373,6 +395,8 @@
       const dedupeKey = rpid || (uid + ':' + text.slice(0, 48));
       if (!state.seenRpids.has(dedupeKey)) {
         rememberRpid(dedupeKey);
+        state.parsedComments += 1;
+        state.apiComments += 1;
         const entry = { uid, name, text, rpid };
         rememberRecent(entry);
         evaluateEntry(entry);
@@ -422,6 +446,9 @@
 
     const key = (entry.rpid || entry.uid) + '::' + hit.rule.src;
     if (state.hitKeys.has(key)) return;
+    if (state.cfg.debug) {
+      console.info(PREFIX, '[debug] 命中', 'UID=' + entry.uid, '规则=' + hit.rule.src, '片段=' + hit.snippet);
+    }
 
     if (state.cfg.skipUp && state.upUid && entry.uid === state.upUid) {
       state.hitKeys.add(key);
@@ -690,48 +717,54 @@
 
   /* ==================== 网络拦截 ==================== */
 
-  function installNetworkHooks() {
-    if (window.__bkbHooked) return;
-    window.__bkbHooked = true;
+  let parseErrorWarned = false;
+  const warnParseOnce = function (error) {
+    if (parseErrorWarned) return;
+    parseErrorWarned = true;
+    console.warn(PREFIX, '解析评论响应失败（仅提示一次）：', error);
+  };
 
-    let parseErrorWarned = false;
-    const warnParseOnce = function (error) {
-      if (parseErrorWarned) return;
-      parseErrorWarned = true;
-      console.warn(PREFIX, '解析评论响应失败（仅提示一次）：', error);
-    };
-
+  function wrapFetch() {
     const rawFetch = window.fetch;
-    if (typeof rawFetch === 'function') {
-      window.fetch = function bkbFetch(input) {
-        const promise = rawFetch.apply(this, arguments);
-        try {
-          const url = typeof input === 'string' ? input : (input && (input.url || input.href)) || '';
-          if (isCommentListApi(url)) {
-            promise.then(function (response) {
-              try {
-                response.clone().json().then(function (json) {
-                  try { handleCommentPayload(json, url); } catch (e) { warnParseOnce(e); }
-                }).catch(function () { /* 非 JSON 响应 */ });
-              } catch (e) { warnParseOnce(e); }
-            }).catch(function () { /* 原请求失败 */ });
-          }
-        } catch (e) { /* 忽略 */ }
-        return promise;
-      };
-    }
+    if (typeof rawFetch !== 'function' || rawFetch.__bkbFetch) return;
 
-    const XHR = window.XMLHttpRequest;
-    if (XHR && XHR.prototype) {
-      const rawOpen = XHR.prototype.open;
-      const rawSend = XHR.prototype.send;
+    const wrapped = function bkbFetch(input) {
+      const promise = rawFetch.apply(this, arguments);
+      try {
+        const url = typeof input === 'string' ? input : (input && (input.url || input.href)) || '';
+        if (isCommentListApi(url)) {
+          promise.then(function (response) {
+            try {
+              response.clone().json().then(function (json) {
+                try { handleCommentPayload(json, url); } catch (e) { warnParseOnce(e); }
+              }).catch(function () { /* 非 JSON 响应 */ });
+            } catch (e) { warnParseOnce(e); }
+          }).catch(function () { /* 原请求失败 */ });
+        }
+      } catch (e) { /* 忽略 */ }
+      return promise;
+    };
+    wrapped.__bkbFetch = true;
+    window.fetch = wrapped;
+  }
 
-      XHR.prototype.open = function bkbOpen(method, url) {
+  function wrapXhr() {
+    const proto = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
+    if (!proto) return;
+
+    if (!proto.open.__bkbOpen) {
+      const rawOpen = proto.open;
+      const wrappedOpen = function bkbOpen(method, url) {
         try { this.__bkbUrl = typeof url === 'string' ? url : ''; } catch (e) { /* 忽略 */ }
         return rawOpen.apply(this, arguments);
       };
+      wrappedOpen.__bkbOpen = true;
+      proto.open = wrappedOpen;
+    }
 
-      XHR.prototype.send = function bkbSend() {
+    if (!proto.send.__bkbSend) {
+      const rawSend = proto.send;
+      const wrappedSend = function bkbSend() {
         const url = this.__bkbUrl || '';
         if (isCommentListApi(url)) {
           this.addEventListener('load', function () {
@@ -749,9 +782,153 @@
         }
         return rawSend.apply(this, arguments);
       };
+      wrappedSend.__bkbSend = true;
+      proto.send = wrappedSend;
     }
+  }
 
-    console.info(PREFIX, 'v' + VERSION + ' 已接管评论接口');
+  function installNetworkHooks() {
+    if (!window.__bkbHooked) {
+      window.__bkbHooked = true;
+      console.info(PREFIX, 'v' + VERSION + ' 已接管评论接口');
+    }
+    wrapFetch();
+    wrapXhr();
+  }
+
+  /** 页面脚本可能在我们之后改写 fetch / XHR，定期检查并重新接管 */
+  function ensureHooksAlive() {
+    try {
+      if (typeof window.fetch === 'function' && !window.fetch.__bkbFetch) {
+        wrapFetch();
+        if (!state.hookBroken) {
+          state.hookBroken = true;
+          console.warn(PREFIX, '检测到页面改写了 fetch，已重新接管评论接口');
+          if (ui.status) renderStatus();
+        }
+      }
+      const proto = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
+      if (proto && typeof proto.send === 'function' && !proto.send.__bkbSend) {
+        wrapXhr();
+      }
+    } catch (e) { /* 忽略 */ }
+  }
+
+  /* ==================== 页面扫描兜底 ==================== */
+
+  function shadowOf(el) {
+    try { return el && el.shadowRoot ? el.shadowRoot : null; } catch (e) { return null; }
+  }
+
+  /** 从新版评论区的一个 renderer shadowRoot 里读作者 UID / 昵称 / 正文 */
+  function readNewComment(root) {
+    if (!root) return null;
+    const userInfo = root.querySelector('bili-comment-user-info');
+    const infoRoot = shadowOf(userInfo);
+    const info = infoRoot ? infoRoot.getElementById('info') : null;
+    const nameEl = info ? info.querySelector('#user-name > a') : null;
+    if (!nameEl) return null;
+
+    const href = nameEl.href || nameEl.getAttribute('href') || '';
+    const matched = String(href).match(/space\.bilibili\.com\/(\d+)/);
+    const uid = matched ? Number(matched[1]) : 0;
+
+    const richRoot = shadowOf(root.querySelector('bili-rich-text'));
+    const contents = richRoot ? richRoot.getElementById('contents') : null;
+    const text = contents ? String(contents.textContent || '').trim() : '';
+    if (!(uid > 0) || !text) return null;
+    return { uid: uid, name: String(nameEl.textContent || '').trim(), text: text };
+  }
+
+  /** 遍历页面上已经渲染出来的评论（新版 Web Component + 旧版列表） */
+  function collectDomComments() {
+    const list = [];
+
+    try {
+      const apps = document.querySelectorAll('bili-comments');
+      for (let i = 0; i < apps.length; i++) {
+        const appRoot = shadowOf(apps[i]);
+        if (!appRoot) continue;
+        const threads = appRoot.querySelectorAll('#feed > bili-comment-thread-renderer');
+        for (let j = 0; j < threads.length; j++) {
+          const threadRoot = shadowOf(threads[j]);
+          if (!threadRoot) continue;
+
+          const commentHost = threadRoot.getElementById('comment');
+          const main = readNewComment(shadowOf(commentHost) || threadRoot);
+          if (main) list.push(main);
+
+          const repliesRoot = shadowOf(threadRoot.querySelector('bili-comment-replies-renderer'));
+          if (!repliesRoot) continue;
+          const replies = repliesRoot.querySelectorAll('bili-comment-reply-renderer');
+          for (let k = 0; k < replies.length; k++) {
+            const reply = readNewComment(shadowOf(replies[k]));
+            if (reply) list.push(reply);
+          }
+        }
+      }
+    } catch (e) { /* 结构变化时忽略 */ }
+
+    try {
+      const items = document.querySelectorAll('.reply-list > .reply-item');
+      for (let i = 0; i < items.length; i++) {
+        const root = items[i].querySelector('.root-reply-container');
+        if (!root) continue;
+        const nameEl = root.querySelector('.user-name');
+        const contentEl = root.querySelector('.reply-content');
+        const uid = nameEl ? Number(nameEl.getAttribute('data-user-id')) : 0;
+        const text = contentEl ? String(contentEl.textContent || '').trim() : '';
+        if (uid > 0 && text) list.push({ uid: uid, name: String(nameEl.textContent || '').trim(), text: text });
+
+        const subs = items[i].querySelectorAll('.sub-reply-item');
+        for (let j = 0; j < subs.length; j++) {
+          const subName = subs[j].querySelector('.sub-user-name');
+          const subContent = subs[j].querySelector('.reply-content');
+          const subUid = subName ? Number(subName.getAttribute('data-user-id')) : 0;
+          const subText = subContent ? String(subContent.textContent || '').trim() : '';
+          if (subUid > 0 && subText) list.push({ uid: subUid, name: String(subName.textContent || '').trim(), text: subText });
+        }
+      }
+    } catch (e) { /* 忽略 */ }
+
+    return list;
+  }
+
+  function scanDomComments(options) {
+    const silent = !!(options && options.silent);
+    const list = collectDomComments();
+    let added = 0;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const key = 'dom:' + item.uid + ':' + item.text.slice(0, 48);
+      if (state.seenRpids.has(key)) continue;
+      rememberRpid(key);
+      state.parsedComments += 1;
+      state.domParsed += 1;
+      const entry = { uid: item.uid, name: item.name, text: item.text, rpid: '' };
+      rememberRecent(entry);
+      evaluateEntry(entry);
+      added += 1;
+    }
+    if (!silent) {
+      toast('页面扫描：读到 ' + list.length + ' 条评论，新处理 ' + added + ' 条', 'ok');
+    }
+    if (state.cfg && state.cfg.debug) {
+      console.info(PREFIX, '[debug] 页面扫描', '读到', list.length, '新增', added, '累计', state.parsedComments);
+    }
+    if (ui.status) renderStatus();
+    return { total: list.length, added: added };
+  }
+
+  /** 每 3 秒扫一次已渲染评论，作为接口解析之外的兜底（去重，不会重复处理） */
+  function startDomFallback() {
+    setInterval(function () {
+      try {
+        if (!state.cfg.enabled || !state.rules.length || state.paused) return;
+        if (!document.querySelector('bili-comments') && !document.querySelector('.reply-list')) return;
+        scanDomComments({ silent: true });
+      } catch (e) { /* 忽略 */ }
+    }, 3000);
   }
 
   /* ==================== 面板 UI ==================== */
@@ -881,6 +1058,7 @@
     '      <div class="row wrap">',
     '        <label class="chk"><input type="checkbox" data-k="enabled"><span>启用自动拉黑</span></label>',
     '        <label class="chk"><input type="checkbox" data-k="dryRun"><span>试运行（只记录，不拉黑）</span></label>',
+    '        <label class="chk"><input type="checkbox" data-k="debug"><span>调试日志</span></label>',
     '      </div>',
     '      <label class="lbl">关键词（每行一个，re: 开头按正则处理）</label>',
     '      <textarea data-k="keywords" rows="6" spellcheck="false" placeholder="广告&#10;re:^买.{0,4}粉&#10;# 井号开头的行会被忽略"></textarea>',
@@ -898,6 +1076,7 @@
     '      <textarea data-k="whitelist" rows="2" spellcheck="false" placeholder="123456"></textarea>',
     '      <div class="btns">',
     '        <button class="btn primary" data-act="save">保存并应用</button>',
+    '        <button class="btn" data-act="scan">扫描页面评论</button>',
     '        <button class="btn" data-act="export">导出拉黑记录</button>',
     '        <button class="btn" data-act="reset">恢复默认</button>',
     '      </div>',
@@ -950,6 +1129,14 @@
     ui.toastEl = $('[data-el="toast"]');
 
     root.addEventListener('click', onRootClick);
+    root.addEventListener('change', function (event) {
+      const el = event.target;
+      if (!el || !el.getAttribute || !el.getAttribute('data-k')) return;
+      if (!ui.mask || ui.mask.hidden) return;
+      if (el.getAttribute('data-k') === 'testText') return;
+      // 修改任意配置项后立即生效，避免「填了关键词但忘了点保存」
+      applyForm({ silent: true });
+    });
     root.addEventListener('keydown', onRootKeydown);
     document.addEventListener('keydown', function (event) {
       if (event.key === 'Escape' && ui.mask && !ui.mask.hidden) closePanel();
@@ -982,6 +1169,7 @@
     if (act === 'open') openPanel();
     else if (act === 'close') closePanel();
     else if (act === 'save') saveForm();
+    else if (act === 'scan') scanDomComments({ silent: false });
     else if (act === 'reset') resetConfig();
     else if (act === 'export') exportBlocked();
     else if (act === 'test') runKeywordTest();
@@ -997,6 +1185,9 @@
     syncFormFromConfig();
     renderStatus();
     renderLog();
+    if (state.apiComments === 0) {
+      setTimeout(function () { scanDomComments({ silent: true }); }, 50);
+    }
     const first = $('[data-k="keywords"]');
     if (first) setTimeout(function () { first.focus(); }, 30);
   }
@@ -1077,6 +1268,7 @@
     const map = {
       enabled: state.cfg.enabled,
       dryRun: state.cfg.dryRun,
+      debug: state.cfg.debug,
       matchReplies: state.cfg.matchReplies,
       skipUp: state.cfg.skipUp,
       ignoreCase: state.cfg.ignoreCase,
@@ -1098,6 +1290,7 @@
     return normalizeConfig({
       enabled: !!(get('enabled') && get('enabled').checked),
       dryRun: !!(get('dryRun') && get('dryRun').checked),
+      debug: !!(get('debug') && get('debug').checked),
       matchReplies: !!(get('matchReplies') && get('matchReplies').checked),
       skipUp: !!(get('skipUp') && get('skipUp').checked),
       ignoreCase: !!(get('ignoreCase') && get('ignoreCase').checked),
@@ -1108,17 +1301,28 @@
     });
   }
 
-  function saveForm() {
-    state.cfg = readForm();
+  function applyForm(options) {
+    const silent = !!(options && options.silent);
+    const next = readForm();
+    const changed = JSON.stringify(next) !== JSON.stringify(state.cfg);
+    state.cfg = next;
     saveJSON(STORE_KEYS.config, state.cfg);
     rebuildRules();
     state.capWarned = false;
     state.paused = false;
     state.pauseReason = '';
     syncFormFromConfig();
+    console.info(PREFIX, '已保存配置：关键词 ' + state.rules.length + ' 条，' +
+      (state.cfg.enabled ? '启用' : '停用') + (state.cfg.dryRun ? '，试运行' : ''));
     renderStatus();
-    toast('已保存：' + state.rules.length + ' 条关键词', 'ok');
+    if (!silent) toast('已保存：' + state.rules.length + ' 条关键词', 'ok');
     reEvaluateRecent();
+    if (state.apiComments === 0) scanDomComments({ silent: true });
+    return changed;
+  }
+
+  function saveForm() {
+    applyForm({ silent: false });
   }
 
   function resetConfig() {
@@ -1154,7 +1358,7 @@
       text = '已启用，但还没有关键词';
       cls += ' warn';
     } else {
-      text = '运行中 · ' + names + ' 条关键词 · 今日拉黑 ' + state.stats.count + ' 人 · 本页 ' + state.pageBlocked + ' 人';
+      text = '运行中 · ' + names + ' 条关键词 · 已解析 ' + state.parsedComments + ' 条评论 · 本页拉黑 ' + state.pageBlocked + ' 人 · 今日 ' + state.stats.count + ' 人';
       if (state.cfg.dryRun) text += ' · 试运行';
       cls += ' ok';
     }
@@ -1168,6 +1372,9 @@
       if (state.cfg.dryRun) messages.push('试运行中：只写日志，不调用拉黑接口。');
       for (let i = 0; i < state.ruleErrors.length; i++) messages.push(state.ruleErrors[i]);
       for (let i = 0; i < state.keywordWarnings.length; i++) messages.push(state.keywordWarnings[i]);
+      if (state.hookBroken) messages.push('页面改写过 fetch，脚本已尝试重新接管；若仍无记录请刷新页面。');
+      if (names && !state.parsedComments) messages.push('还没读到评论：先向下滚动到评论区；一直为 0 就点「扫描页面评论」或刷新页面。');
+      if (names && state.apiComments === 0 && state.domParsed > 0) messages.push('当前用页面扫描兜底（接口未捕获到评论）。');
       if (!state.cfg.keywords.trim()) messages.push('示例：广告 / 代练 / re:^买.{0,4}粉');
       hint.textContent = messages.join('；');
       hint.className = 'hint' + (state.ruleErrors.length ? ' error' : (state.keywordWarnings.length ? ' warn' : ''));
@@ -1411,6 +1618,8 @@
         return hit ? { rule: hit.rule.src, snippet: hit.snippet } : null;
       },
       handlePayload: handleCommentPayload,
+      scanDomComments: scanDomComments,
+      _ensureHooksAlive: ensureHooksAlive,
       _state: state,
     };
     try {
@@ -1442,6 +1651,10 @@
     } else {
       buildUI();
     }
+
+    // 页面脚本改写 fetch / XHR 后重新接管；接口没拿到评论时用页面扫描兜底
+    setInterval(ensureHooksAlive, 5000);
+    startDomFallback();
 
     console.info(PREFIX, 'v' + VERSION + ' 已就绪；关键词 ' + state.rules.length + ' 条；登录：' + (state.selfUid ? '是' : '否'));
   }
